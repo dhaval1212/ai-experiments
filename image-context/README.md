@@ -19,9 +19,10 @@ Input images can be `.png`, `.jpg`, `.jpeg`, or `.webp`. Optional `.txt`, `.url`
 
 ## Setup
 
-From this directory:
+From the `image-context/` directory:
 
 ```bash
+cd image-context
 python3 -m venv image-context-venv
 source image-context-venv/bin/activate
 pip install -e .
@@ -45,7 +46,10 @@ Edit `.env` in this directory:
 
 ## Run
 
+From the `image-context/` directory (so relative paths like `./output/Interview_Question_Bank.docx` and `output/.agent_cache/` resolve inside `image-context/`):
+
 ```bash
+cd image-context
 source image-context-venv/bin/activate
 image-context
 ```
