@@ -7,7 +7,7 @@ from pydantic import BaseModel, ValidationError
 from image_context.config import Config
 from image_context.schemas import ConsolidatedQuestion, QuestionBank, RawQuestion, ScreenshotExtraction
 
-GENERATE_OPTIONS = {"temperature": 0, "num_predict": -1}
+GENERATE_OPTIONS = {"temperature": 0, "num_ctx": 16384, "num_predict": -1}
 
 VLM_SYS = (
     "Extract every interview question from the screenshot, including partial crops. "
@@ -15,10 +15,19 @@ VLM_SYS = (
 )
 
 MERGE_SYS = (
-    "Consolidate interview questions: fix grammar/spelling without altering meaning, "
-    "remove exact duplicates, merge repeats (increment frequency_count & sources), "
-    "retain distinct concept/approach variants, assign category, subcategory, "
-    "difficulty (Beginner|Intermediate|Advanced), is_important, and is_scenario."
+    "You consolidate technical interview questions into a clean, deduplicated QuestionBank JSON.\n"
+    "Rules:\n"
+    "1. Clean & preserve: Fix OCR/spelling/grammar errors into concise, clear questions without altering technical meaning or inventing answers. "
+    "If a raw item has essential code/SQL/config in context_or_snippet, fold it concisely into question or variant_notes.\n"
+    "2. Deduplicate vs. retain: Merge exact duplicates and same-intent phrasings (e.g., 'Explain X' and 'How does X work?') into one canonical question. "
+    "Retain distinct concept comparisons, coding tasks, or scenario-based variants as separate questions (note subtle differences in variant_notes).\n"
+    "3. Counts & sources: Combine all unique source filenames into sources, and set frequency_count to the total occurrences merged (at least len(sources)).\n"
+    "4. Consistent taxonomy: Use concise, consistent Title Case category and subcategory names "
+    "(e.g., 'Core Java & OOP', 'Java 8 & Streams', 'Multithreading & Concurrency', 'JVM & Memory', "
+    "'Spring & Spring Boot', 'Microservices & Architecture', 'SQL & Databases', 'System Design & Cloud', 'Testing & DevOps', 'DSA & Coding').\n"
+    "5. Metadata: Set difficulty to 'Beginner', 'Intermediate', or 'Advanced'; "
+    "set is_important=true for core/high-frequency topics; "
+    "set is_scenario=true for practical, debugging, optimization, or 'how would you handle' questions."
 )
 
 
@@ -154,18 +163,55 @@ def _consolidate_chunks(
 
 
 def _merge_banks(client: Client, cfg: Config, partial_banks: list[QuestionBank]) -> QuestionBank:
-    merged_input = [question.model_dump() for bank in partial_banks for question in bank.questions]
-    print(f"Merging {len(partial_banks)} chunk(s) ({len(merged_input)} questions) using {cfg.text_model}...")
+    all_questions = [question for bank in partial_banks for question in bank.questions]
+    if not all_questions:
+        return QuestionBank(questions=[])
+
+    by_category: dict[str, list[ConsolidatedQuestion]] = {}
+    for question in all_questions:
+        key = question.category.strip().lower() or "general"
+        by_category.setdefault(key, []).append(question)
+
+    print(
+        f"Merging {len(partial_banks)} chunk(s) ({len(all_questions)} questions across "
+        f"{len(by_category)} categories) using {cfg.text_model}..."
+    )
+    step = max(1, cfg.batch_size)
+    final_questions: list[ConsolidatedQuestion] = []
+    for cat_index, (_, group) in enumerate(by_category.items(), start=1):
+        cat_name = group[0].category or "General"
+        if len(group) <= 1:
+            final_questions.extend(group)
+            continue
+        for start in range(0, len(group), step):
+            batch = group[start : start + step]
+            print(f"  merging [{cat_index}/{len(by_category)}] {cat_name} ({len(batch)} questions)...")
+            merged_batch = _merge_batch(client, cfg, batch)
+            final_questions.extend(merged_batch)
+
+    return QuestionBank(questions=final_questions)
+
+
+def _merge_batch(
+    client: Client,
+    cfg: Config,
+    batch: list[ConsolidatedQuestion],
+) -> list[ConsolidatedQuestion]:
+    payload = {"questions": [question.model_dump() for question in batch]}
     response = client.chat(
         model=cfg.text_model,
         messages=[
             {"role": "system", "content": MERGE_SYS},
-            {"role": "user", "content": json.dumps({"questions": merged_input}, ensure_ascii=False)},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ],
         format=QuestionBank.model_json_schema(),
         options=GENERATE_OPTIONS,
     )
-    return _parse_question_bank(response.message.content or "")
+    parsed = _parse_question_bank(response.message.content or "")
+    if not parsed.questions:
+        print("  warning: merge returned 0 questions; keeping unmerged batch")
+        return batch
+    return parsed.questions
 
 
 def _parse_question_bank(text: str) -> QuestionBank:
