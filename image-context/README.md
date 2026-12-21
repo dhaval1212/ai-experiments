@@ -32,7 +32,11 @@ The virtualenv folder name is your choice. `image-context-venv` is only an examp
 
 ## Configure
 
-Edit `.env` in this directory:
+Copy `.env.example` to `.env` in `image-context/` and edit it as needed:
+
+```bash
+cp .env.example .env
+```
 
 | Variable | Purpose |
 |---|---|
