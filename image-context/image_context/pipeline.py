@@ -1,0 +1,213 @@
+import json
+from pathlib import Path
+
+from ollama import Client
+from pydantic import BaseModel, ValidationError
+
+from image_context.config import Config
+from image_context.schemas import ConsolidatedQuestion, QuestionBank, RawQuestion, ScreenshotExtraction
+
+GENERATE_OPTIONS = {"temperature": 0, "num_predict": -1}
+
+VLM_SYS = (
+    "Extract every interview question from the screenshot, including partial crops. "
+    "Keep code/SQL/config snippets in context_or_snippet. Do not invent answers."
+)
+
+MERGE_SYS = (
+    "Consolidate interview questions: fix grammar/spelling without altering meaning, "
+    "remove exact duplicates, merge repeats (increment frequency_count & sources), "
+    "retain distinct concept/approach variants, assign category, subcategory, "
+    "difficulty (Beginner|Intermediate|Advanced), is_important, and is_scenario."
+)
+
+
+def run_pipeline(cfg: Config, images: list[Path], links: list[str]) -> QuestionBank:
+    client = Client(host=cfg.ollama_host)
+    work_dir = cfg.output_docx.parent / ".agent_cache"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = work_dir / "extractions.jsonl"
+
+    done_sources: set[str] = set()
+    extractions: list[ScreenshotExtraction] = []
+
+    if ckpt_path.exists():
+        for line in ckpt_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                rec = ScreenshotExtraction.model_validate_json(line)
+                extractions.append(rec)
+                done_sources.add(rec.source_ref)
+
+    _extract_new_images(client, cfg, images, done_sources, extractions, ckpt_path)
+
+    flat_items = [
+        {"source": extraction.source_ref, **question.model_dump()}
+        for extraction in extractions
+        for question in extraction.questions
+    ]
+    partial_banks = _consolidate_chunks(client, cfg, flat_items, links)
+    bank = _merge_banks(client, cfg, partial_banks)
+
+    for idx, question in enumerate(bank.questions, start=1):
+        question.id = idx
+
+    (work_dir / "question_bank.json").write_text(bank.model_dump_json(indent=2), encoding="utf-8")
+    return bank
+
+
+def _extract_new_images(
+    client: Client,
+    cfg: Config,
+    images: list[Path],
+    done_sources: set[str],
+    extractions: list[ScreenshotExtraction],
+    ckpt_path: Path,
+) -> None:
+    skipped = [image for image in images if image.name in done_sources]
+    for image in skipped:
+        print(f"Skipping (already processed): {image.name}")
+    if skipped:
+        print(f"Skipped {len(skipped)} already-processed image(s)")
+
+    pending = [image for image in images if image.name not in done_sources]
+    if not pending:
+        return
+
+    with ckpt_path.open("a", encoding="utf-8") as checkpoint:
+        for index, image in enumerate(pending, start=1):
+            print(f"Extracting {index}/{len(pending)}: {image.name}")
+            parsed = _extract_image(client, cfg, image)
+            extractions.append(parsed)
+            checkpoint.write(parsed.model_dump_json() + "\n")
+            checkpoint.flush()
+            print(f"  kept {len(parsed.questions)} questions")
+
+
+def _extract_image(client: Client, cfg: Config, image: Path) -> ScreenshotExtraction:
+    prompts = (
+        f"Source: {image.name}. Extract all interview questions.",
+        (
+            f"Source: {image.name}. Extract all interview questions again as one complete JSON object. "
+            "Keep each context_or_snippet under 240 characters."
+        ),
+    )
+    last_error: ValidationError | None = None
+    last_text = ""
+    for attempt, prompt in enumerate(prompts, start=1):
+        response = client.chat(
+            model=cfg.vlm_model,
+            messages=[
+                {"role": "system", "content": VLM_SYS},
+                {"role": "user", "content": prompt, "images": [str(image)]},
+            ],
+            format=ScreenshotExtraction.model_json_schema(),
+            options=GENERATE_OPTIONS,
+        )
+        last_text = response.message.content or ""
+        try:
+            parsed = ScreenshotExtraction.model_validate_json(last_text)
+        except ValidationError as exc:
+            last_error = exc
+            print(f"  incomplete JSON on attempt {attempt} (done_reason={response.done_reason})")
+            continue
+        parsed.source_ref = image.name
+        return parsed
+
+    salvaged = _salvage_model(last_text, ScreenshotExtraction, RawQuestion, {"source_ref": image.name})
+    if salvaged is not None:
+        salvaged.source_ref = image.name
+        print(f"  reply was cut off; kept {len(salvaged.questions)} complete questions from {image.name}")
+        return salvaged
+    assert last_error is not None
+    raise last_error
+
+
+def _consolidate_chunks(
+    client: Client,
+    cfg: Config,
+    flat_items: list[dict],
+    links: list[str],
+) -> list[QuestionBank]:
+    partial_banks: list[QuestionBank] = []
+    for index in range(0, max(1, len(flat_items)), cfg.batch_size):
+        chunk = flat_items[index : index + cfg.batch_size]
+        payload = {"questions": chunk, "links_not_scraped": links if index == 0 else []}
+        response = client.chat(
+            model=cfg.text_model,
+            messages=[
+                {"role": "system", "content": MERGE_SYS},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ],
+            format=QuestionBank.model_json_schema(),
+            options=GENERATE_OPTIONS,
+        )
+        partial_banks.append(_parse_question_bank(response.message.content or ""))
+    return partial_banks
+
+
+def _merge_banks(client: Client, cfg: Config, partial_banks: list[QuestionBank]) -> QuestionBank:
+    merged_input = [question.model_dump() for bank in partial_banks for question in bank.questions]
+    response = client.chat(
+        model=cfg.text_model,
+        messages=[
+            {"role": "system", "content": MERGE_SYS},
+            {"role": "user", "content": json.dumps({"questions": merged_input}, ensure_ascii=False)},
+        ],
+        format=QuestionBank.model_json_schema(),
+        options=GENERATE_OPTIONS,
+    )
+    return _parse_question_bank(response.message.content or "")
+
+
+def _parse_question_bank(text: str) -> QuestionBank:
+    try:
+        return QuestionBank.model_validate_json(text)
+    except ValidationError:
+        salvaged = _salvage_model(text, QuestionBank, ConsolidatedQuestion, {})
+        if salvaged is not None:
+            print(f"Consolidation reply was cut off; kept {len(salvaged.questions)} complete questions")
+            return salvaged
+        raise
+
+
+def _salvage_model(
+    text: str,
+    model: type[BaseModel],
+    item_model: type[BaseModel],
+    defaults: dict,
+) -> BaseModel | None:
+    items = []
+    for obj in _complete_objects(text):
+        try:
+            items.append(item_model.model_validate(obj))
+        except ValidationError:
+            continue
+    if not items:
+        return None
+    payload = {**defaults, "questions": [item.model_dump() for item in items]}
+    return model.model_validate(payload)
+
+
+def _complete_objects(text: str) -> list[dict]:
+    marker = text.find('"questions"')
+    start = text.find("[", marker if marker >= 0 else 0)
+    if start < 0:
+        return []
+
+    decoder = json.JSONDecoder()
+    items: list[dict] = []
+    index = start + 1
+    length = len(text)
+    while index < length:
+        while index < length and text[index] in " \n\r\t,":
+            index += 1
+        if index >= length or text[index] in "]}":
+            break
+        try:
+            obj, end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            break
+        if isinstance(obj, dict):
+            items.append(obj)
+        index = end
+    return items

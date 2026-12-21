@@ -1,0 +1,26 @@
+# Environment / local config
+.env
+.env.*
+!.env.example
+
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+*-venv/
+
+# Generated output and extraction cache
+output/
+.agent_cache/
+
+# OS / IDE files
+.DS_Store
+.vscode/
+.idea/
