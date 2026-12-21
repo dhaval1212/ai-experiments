@@ -45,13 +45,16 @@ def run_pipeline(cfg: Config, images: list[Path], links: list[str]) -> QuestionB
         for extraction in extractions
         for question in extraction.questions
     ]
+    print(f"Loaded {len(flat_items)} raw question(s) from {len(extractions)} image(s)")
     partial_banks = _consolidate_chunks(client, cfg, flat_items, links)
     bank = _merge_banks(client, cfg, partial_banks)
 
     for idx, question in enumerate(bank.questions, start=1):
         question.id = idx
 
-    (work_dir / "question_bank.json").write_text(bank.model_dump_json(indent=2), encoding="utf-8")
+    bank_path = work_dir / "question_bank.json"
+    bank_path.write_text(bank.model_dump_json(indent=2), encoding="utf-8")
+    print(f"Consolidated into {len(bank.questions)} question(s) (saved {bank_path.name})")
     return bank
 
 
@@ -129,8 +132,11 @@ def _consolidate_chunks(
     links: list[str],
 ) -> list[QuestionBank]:
     partial_banks: list[QuestionBank] = []
-    for index in range(0, max(1, len(flat_items)), cfg.batch_size):
-        chunk = flat_items[index : index + cfg.batch_size]
+    step = max(1, cfg.batch_size)
+    total_chunks = max(1, (len(flat_items) + step - 1) // step)
+    for chunk_num, index in enumerate(range(0, max(1, len(flat_items)), step), start=1):
+        chunk = flat_items[index : index + step]
+        print(f"Consolidating chunk {chunk_num}/{total_chunks} ({len(chunk)} questions) using {cfg.text_model}...")
         payload = {"questions": chunk, "links_not_scraped": links if index == 0 else []}
         response = client.chat(
             model=cfg.text_model,
@@ -141,12 +147,15 @@ def _consolidate_chunks(
             format=QuestionBank.model_json_schema(),
             options=GENERATE_OPTIONS,
         )
-        partial_banks.append(_parse_question_bank(response.message.content or ""))
+        parsed_bank = _parse_question_bank(response.message.content or "")
+        print(f"  kept {len(parsed_bank.questions)} question(s)")
+        partial_banks.append(parsed_bank)
     return partial_banks
 
 
 def _merge_banks(client: Client, cfg: Config, partial_banks: list[QuestionBank]) -> QuestionBank:
     merged_input = [question.model_dump() for bank in partial_banks for question in bank.questions]
+    print(f"Merging {len(partial_banks)} chunk(s) ({len(merged_input)} questions) using {cfg.text_model}...")
     response = client.chat(
         model=cfg.text_model,
         messages=[
