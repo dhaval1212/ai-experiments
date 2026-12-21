@@ -1,0 +1,2 @@
+[console_scripts]
+image-context = image_context.main:main
